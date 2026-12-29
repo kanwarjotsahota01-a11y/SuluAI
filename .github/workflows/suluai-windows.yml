@@ -1,0 +1,122 @@
+name: SULUAI Windows preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['suluai/**', '.github/workflows/suluai-windows.yml', 'clients/core/src/consent.rs']
+permissions:
+  contents: read
+concurrency:
+  group: suluai-windows
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUST_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Configure Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup default $env:RUST_TOOLCHAIN
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+      - name: Apply GUI consent adapter
+        shell: pwsh
+        run: Copy-Item suluai/consent-patched.rs clients/core/src/consent.rs -Force
+      - name: Test upstream Rust core and Windows client
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows -p freefall-client-core
+          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
+      - name: Stage real upstream Windows engine
+        shell: pwsh
+        run: |
+          clients/windows/packaging/build-msi.ps1 -HostPython python -Version 0.4.0
+          python -I scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.4.0-x64.msi
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream package check failed' }
+      - name: Compile SULUAI desktop
+        shell: pwsh
+        run: |
+          dotnet publish suluai/SuluAI.csproj -c Release -r win-x64 --self-contained true -o "$env:RUNNER_TEMP\suluai-gui" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop compilation failed' }
+          $stage=(Resolve-Path clients/windows/packaging/out/stage).Path
+          Copy-Item "$env:RUNNER_TEMP\suluai-gui\*" $stage -Recurse -Force
+          Copy-Item suluai/PACKAGE-README.txt "$stage\SULUAI-README.txt"
+          Copy-Item suluai/UPSTREAM.md $stage
+          if (-not (Test-Path "$stage\SuluAI.exe")) { throw 'The desktop executable is missing' }
+          $p=Start-Process "$stage\SuluAI.exe" -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Offline demo failed with exit code $($p.ExitCode)" }
+      - name: Build portable and setup EXE
+        shell: pwsh
+        run: |
+          $stage=(Resolve-Path clients/windows/packaging/out/stage).Path
+          $out=Join-Path $PWD 'suluai-dist'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          # The portable contains the full application and its bundled engine.
+          Compress-Archive -Path "$stage\*" -DestinationPath "$out\SuluAI-Portable-v1.0.0-x64.zip" -CompressionLevel Optimal
+          $iscc=Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 is not installed on this Windows runner' }
+          & $iscc "/DStageDir=$stage" "/DOutputDir=$out" suluai/SuluAI.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+      - name: Verify relocated portable and install/uninstall
+        shell: pwsh
+        run: |
+          $out=Join-Path $PWD 'suluai-dist'
+          $portable=Join-Path $env:RUNNER_TEMP 'suluai-portable-check'
+          Expand-Archive "$out\SuluAI-Portable-v1.0.0-x64.zip" $portable
+          $p=Start-Process "$portable\SuluAI.exe" -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Relocated portable failed the offline demo' }
+          $install=Join-Path $env:RUNNER_TEMP 'suluai-install-check'
+          $p=Start-Process "$out\SuluAI-Setup-v1.0.0-x64.exe" -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="'+$install+'"')) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Installation failed' }
+          try {
+            $p=Start-Process "$install\SuluAI.exe" -ArgumentList '--self-test' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw 'Installed program failed the offline demo' }
+          } finally {
+            if (Test-Path "$install\unins000.exe") {
+              $p=Start-Process "$install\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              if ($p.ExitCode -ne 0) { throw 'Uninstall failed' }
+            } else { throw 'Uninstaller missing' }
+          }
+          if (Test-Path "$install\SuluAI.exe") { throw 'Uninstall did not remove the app' }
+      - name: SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem suluai-dist -File | Sort-Object Name | ForEach-Object {
+            (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant() + ' *' + $_.Name
+          } | Set-Content suluai-dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SuluAI-windows-x64-preview
+          path: suluai-dist/*
+          if-no-files-found: error
+          retention-days: 30
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: SuluAI-windows-x64-preview
+          path: dist
+      - name: Publish checked preview packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view suluai-v1.0.0 >/dev/null 2>&1; then
+            echo "Preview release already exists; review it before replacing assets."
+            exit 1
+          fi
+          gh release create suluai-v1.0.0 dist/* --target "$GITHUB_SHA" --prerelease --title 'SULUAI 1.0.0 — Windows preview' --notes 'Independent MIT-licensed Freefall fork by HXPPY. Includes native dashboard, offline demo and app-bound Windows preview modes. The installer is unsigned. Windows Drive and voice/Live are not available in this preview; real providers and personal laptop performance are not verified. Offline demo, installer and portable tests are required by this build.'
